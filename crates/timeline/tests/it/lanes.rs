@@ -756,6 +756,43 @@ fn a_lane_latches_its_modifier_tool_at_the_press() {
     assert_eq!(slipped(&seen.borrow()), [false], "a drag begun without Shift moves: {:?}", seen.borrow());
 }
 
+/// A sideways drag that began on a clip's value line without a modifier moves the clip to its end, also when the
+/// modifier of another tool goes down on the way.
+#[trial]
+fn a_clip_drag_from_its_line_keeps_the_tool_of_its_press() {
+    use craft_timeline::ui::{ClipLane, TimelineTool};
+    use craft_timeline::{ClipEdit, ClipId, ClipInfo, TrackId, ValueLineInfo};
+    let seen: Rc<RefCell<Vec<EditEvent<ClipEdit>>>> = Rc::default();
+    let captured = seen.clone();
+    let mut fixture = Fixture::new(move |ui| {
+        let clip = ClipInfo {
+            id: ClipId(4),
+            track: TrackId(1),
+            range: TimeRange::from_bounds(seconds(1.0), seconds(4.0)),
+            name: "Standalone",
+            enabled: true,
+            ..Default::default()
+        };
+        let points = [(seconds(1.0), 0.5), (seconds(4.0), 0.5)];
+        let line = |_: ClipId| Some(ValueLineInfo::new(&points, &[], "volume").name("Volume"));
+        let view = Bind::given(TimeView::new(Tick::ZERO, 80.0));
+        TimelineView::new("Timeline", view, format(), seconds(10.0)).strip().show(ui, |ui, _| {
+            let lane = ClipLane::new(std::slice::from_ref(&clip))
+                .tool(TimelineTool::Selection)
+                .modifier_tool(craft_keymap::Mods::SHIFT, TimelineTool::Slip)
+                .lines(&line, None);
+            captured.borrow_mut().extend(lane.show(ui).edit);
+        });
+    });
+    fixture.room(vec2(900.0, 160.0)).settle();
+    let from = fixture.by_label("Volume").expect("the clip's line").rect.center();
+    fixture.drag_hold_at(from, vec2(40.0, 0.0));
+    fixture.hold(Modifiers::SHIFT).frame(vec![craft_ui::testing::pointer::moved(from + vec2(60.0, 0.0))]);
+    fixture.release_at(from + vec2(60.0, 0.0)).settle();
+    let seen = seen.borrow();
+    assert!(matches!(seen.last(), Some(EditEvent::Commit { after: ClipEdit::Move { .. }, .. })), "{seen:?}");
+}
+
 /// The tools that place and take clips (L-195): a Draw click on empty lane space places one clip there; a Paint drag
 /// places one more for each step it reaches along the lane, every place of the stroke under one gesture; a Delete drag
 /// takes the clip under the press and the clip it crosses, each once, under one gesture; a Mute click takes the clip it

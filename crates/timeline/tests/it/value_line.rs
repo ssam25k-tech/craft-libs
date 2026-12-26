@@ -6,7 +6,7 @@ use std::rc::Rc;
 use craft_behavior::{CancelReason, EditEvent, Mixed, SelectionChange};
 use craft_timeline::ui::{ClipLane, ContextTarget, LineOwner, Timeline, TimelineEdit, TimelineTool, TimelineView, ValueLineEdit, ValueTool};
 use craft_timeline::{
-    ClipId, ClipInfo, FrameRate, Tick, TimeFormat, TimeRange, TimeView, TimelineModel, TrackId, TrackInfo, TrackKind, ValueBend, ValueKey,
+    ClipEdit, ClipId, ClipInfo, FrameRate, Tick, TimeFormat, TimeRange, TimeView, TimelineModel, TrackId, TrackInfo, TrackKind, ValueBend, ValueKey,
     ValueLineInfo,
 };
 use craft_ui::contract::{Bind, Show as _, ShowContainer as _};
@@ -41,6 +41,8 @@ struct Model {
     over: Option<(f64, f64)>,
     /// A third clip, without a line, listed after the second, over this time.
     next: Option<(f64, f64)>,
+    /// The first clip was deleted.
+    deleted: bool,
 }
 
 impl Model {
@@ -94,7 +96,7 @@ impl TimelineModel for Model {
 
     fn clips(&self, track: TrackId, visible: TimeRange) -> Vec<ClipInfo<'_>> {
         let range = TimeRange::from_bounds(seconds(CLIP_START), seconds(CLIP_END));
-        if track != A1 || !range.overlaps(&visible) {
+        if track != A1 || self.deleted || !range.overlaps(&visible) {
             return Vec::new();
         }
         let clip = |id, name, range| ClipInfo { id, track: A1, range, name, label: None, enabled: self.enabled, source: None, ..Default::default() };
@@ -141,6 +143,7 @@ fn panel_at(view: TimeView) -> (Fixture, Rc<RefCell<Model>>, Rc<RefCell<Seen>>) 
         bends: Vec::new(),
         over: None,
         next: None,
+        deleted: false,
     };
     model.redraw();
     let model = Rc::new(RefCell::new(model));
@@ -239,12 +242,13 @@ fn updates(seen: &Seen) -> usize {
 /// on; the release commits it.
 #[trial]
 fn a_resting_line_or_key_drag_reports_no_new_update_until_it_moves() {
-    let (mut fixture, _, seen) = panel();
+    let (mut fixture, model, seen) = panel();
+    // Tall enough that the level does not reach the band's top.
+    model.borrow_mut().height = Some(120.0);
+    fixture.settle();
     let place = Place::of(&fixture);
-    // Across, so the key moves in time, and a little up, so the level moves without reaching the band's top.
-    let by = vec2(12.0, -2.0);
-    // The level between the keys, then the key at 3 s.
-    for from in [place.at(4.0), place.at(3.0)] {
+    // The level between the keys goes up, then the key at 3 s across, so it moves in time.
+    for (from, by) in [(place.at(4.0), vec2(2.0, -12.0)), (place.at(3.0), vec2(12.0, -2.0))] {
         seen.borrow_mut().edits.clear();
         fixture.drag_hold_at(from, by);
         fixture.frame(vec![pointer::moved(from + by * 1.5)]);
@@ -957,4 +961,143 @@ fn a_pen_click_beside_a_track_key_does_not_add_a_second_key_on_the_same_frame() 
     let edits = sets(&seen.borrow());
     assert!(matches!(edits.as_slice(), [ValueLineEdit::AddKey { at, .. }] if *at == seconds(7.0) + FrameRate::FPS_24.tick_of(1)), "{edits:?}");
     assert_eq!(model.borrow().keys.len(), 4);
+}
+
+/// The clip move the drag committed.
+fn moved(seen: &Seen) -> Option<ClipEdit> {
+    seen.edits.iter().find_map(|edit| match edit {
+        TimelineEdit::Clip(EditEvent::Commit { after, .. }) => Some(after.clone()),
+        _ => None,
+    })
+}
+
+/// A clip's line lies across the middle of its clip, where a hand takes hold of the clip to move it: a drag that starts
+/// sideways there moves the clip and leaves its level, as a drag beside the line does; one that starts up or down moves
+/// the level.
+#[trial]
+fn a_drag_on_a_clip_line_moves_the_clip_sideways_and_the_level_up_and_down() {
+    for twice in [false, true] {
+        for by in [vec2(80.0, 0.0), vec2(80.0, 3.0), vec2(-40.0, -3.0), vec2(80.0, -30.0)] {
+            let (mut fixture, _, seen) = panel();
+            let place = Place::of(&fixture);
+            seen.borrow_mut().twice = twice;
+            fixture.drag_at(place.at(4.0), by);
+            let seen = seen.borrow();
+            assert!(line_events(&seen).is_empty(), "{by:?}: the line takes nothing");
+            match moved(&seen) {
+                Some(ClipEdit::Move { clips, delta, .. }) => {
+                    assert_eq!(clips, [ALPHA]);
+                    assert_eq!(delta, seconds(f64::from(by.x) / POINTS_PER_SECOND), "{by:?}");
+                }
+                other => panic!("{by:?} moves the clip: {other:?}"),
+            }
+        }
+        for by in [vec2(0.0, -10.0), vec2(4.0, -10.0), vec2(-4.0, 10.0), vec2(10.0, -10.0)] {
+            let (mut fixture, _, seen) = panel();
+            let place = Place::of(&fixture);
+            seen.borrow_mut().twice = twice;
+            fixture.drag_at(place.at(4.0), by);
+            assert!(matches!(committed(&seen.borrow()), Some(ValueLineEdit::Level { .. })), "{by:?} moves the level");
+            assert!(moved(&seen.borrow()).is_none(), "{by:?}: the clip stays");
+        }
+    }
+}
+
+/// The first movement decides: a level drag that goes sideways later stays one, and so does a clip's that goes down.
+#[trial]
+fn a_drag_on_a_clip_line_keeps_to_what_it_started_as() {
+    for (first, then, level) in [(vec2(0.0, -10.0), vec2(80.0, -10.0), true), (vec2(20.0, 0.0), vec2(40.0, 30.0), false)] {
+        let (mut fixture, _, seen) = panel();
+        let from = Place::of(&fixture).at(4.0);
+        fixture.drag_hold_at(from, first);
+        fixture.frame(vec![pointer::moved(from + then)]);
+        fixture.release_at(from + then);
+        fixture.settle();
+        let seen = seen.borrow();
+        assert_eq!((committed(&seen).is_some(), moved(&seen).is_some()), (level, !level), "{first:?} then {then:?}: {:?}", seen.edits);
+    }
+}
+
+/// Shift, the Pen and a track's line keep a sideways drag on the line, and Escape puts a sideways drag's clip back.
+#[trial]
+fn a_sideways_drag_stays_the_lines_with_shift_or_the_pen_and_on_a_track() {
+    for case in ["shift", "pen", "track"] {
+        let (mut fixture, model, seen) = panel();
+        let from = Place::of(&fixture).at(4.0);
+        match case {
+            "pen" => seen.borrow_mut().tool = TimelineTool::Pen,
+            "track" => model.borrow_mut().on_track = true,
+            _ => {}
+        }
+        fixture.settle();
+        if case == "shift" {
+            fixture.hold(Modifiers::SHIFT).drag_at(from, vec2(40.0, 0.0));
+        } else {
+            fixture.drag_at(from, vec2(40.0, 0.0));
+        }
+        assert!(moved(&seen.borrow()).is_none(), "{case}: the clip stays");
+        assert!(!line_events(&seen.borrow()).is_empty(), "{case}: the drag is the line's");
+    }
+    let (mut fixture, _, seen) = panel();
+    let from = Place::of(&fixture).at(4.0);
+    fixture.drag_hold_at(from, vec2(40.0, 0.0));
+    fixture.key(Key::Escape, Modifiers::NONE);
+    fixture.release_at(from + vec2(40.0, 0.0));
+    let seen = seen.borrow();
+    assert!(moved(&seen).is_none(), "Escape leaves the clip");
+    assert!(seen.edits.iter().any(|edit| matches!(edit, TimelineEdit::Clip(EditEvent::Cancel { .. }))), "{:?}", seen.edits);
+}
+
+/// A press held on the line starts its drag before it has gone anywhere: a point of drift sideways doesn't make it the
+/// clip's, so a careful level change still works.
+#[trial]
+fn a_press_held_on_a_clip_line_moves_the_level() {
+    let (mut fixture, _, seen) = panel();
+    let from = Place::of(&fixture).at(4.0);
+    let drifted = from + vec2(1.0, 0.0);
+    fixture.frame(vec![pointer::moved(from), pointer::press(from)]).frame(vec![pointer::moved(drifted)]);
+    fixture.advance(craft_behavior::press::MAX_CLICK_TIME * 2.0).frame(Vec::new());
+    fixture.frame(vec![pointer::moved(drifted - vec2(0.0, 12.0))]);
+    fixture.release_at(drifted - vec2(0.0, 12.0));
+    fixture.settle();
+    let seen = seen.borrow();
+    assert!(matches!(committed(&seen), Some(ValueLineEdit::Level { .. })), "{:?}", seen.edits);
+    assert!(clip_steps(&seen).is_empty(), "the clip stays: {:?}", seen.edits);
+}
+
+/// A clip deleted while a drag from its line moves it ends that drag the way it ends one from its body, and the next
+/// drag starts afresh.
+#[trial]
+fn a_clip_deleted_during_a_drag_from_its_line_ends_the_drag() {
+    let steps = |on_line: bool| {
+        let (mut fixture, model, seen) = panel();
+        let place = Place::of(&fixture);
+        let from = if on_line { place.at(4.0) } else { pos2(place.at(4.0).x, (place.line_y + place.clip.bottom()) / 2.0) };
+        fixture.drag_hold_at(from, vec2(40.0, 0.0));
+        model.borrow_mut().deleted = true;
+        fixture.frame(vec![pointer::moved(from + vec2(50.0, 0.0))]);
+        fixture.release_at(from + vec2(50.0, 0.0));
+        fixture.settle();
+        let ended = clip_steps(&seen.borrow());
+        model.borrow_mut().deleted = false;
+        fixture.settle();
+        seen.borrow_mut().edits.clear();
+        fixture.drag_at(from, vec2(40.0, 0.0));
+        let again = moved(&seen.borrow()).is_some();
+        (ended, again)
+    };
+    let from_line = steps(true);
+    assert_eq!(from_line, steps(false));
+    assert!(from_line.0.first() == Some(&"begin") && matches!(from_line.0.last(), Some(&"commit" | &"cancel")) && from_line.1, "{from_line:?}");
+}
+
+/// The steps of the clip gestures, in order.
+fn clip_steps(seen: &Seen) -> Vec<&'static str> {
+    let step = |edit: &TimelineEdit| match edit {
+        TimelineEdit::Clip(EditEvent::Begin { .. }) => Some("begin"),
+        TimelineEdit::Clip(EditEvent::Commit { .. }) => Some("commit"),
+        TimelineEdit::Clip(EditEvent::Cancel { .. }) => Some("cancel"),
+        _ => None,
+    };
+    seen.edits.iter().filter_map(step).collect()
 }

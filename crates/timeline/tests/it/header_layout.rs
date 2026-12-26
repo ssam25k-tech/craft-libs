@@ -87,6 +87,8 @@ struct Seen {
     rows: Vec<SeenRow>,
     /// Where the stack sits inside the view.
     stack: Option<Rect>,
+    /// The clip of a live preview has its value line.
+    lined: bool,
 }
 
 struct Rig {
@@ -143,6 +145,7 @@ fn stack_rows(alt_wheel: AltWheel, name: &'static str, least: f32, leading_actio
                     let clips = if *key == clips[0].track { &clips[..] } else { &[] };
                     let lane = ClipLane::new(clips).track(*key).tool(TimelineTool::Selection);
                     let lane = if preview.is_some() { lane.snap(Some(&grid)) } else { lane.line_tool(ValueTool::Draw).lines(&line, None) };
+                    let lane = if shown.borrow().lined { lane.lines(&line, None) } else { lane };
                     TrackRow::new(&tracks[at], icx.cells().to_vec(), lane, false, false)
                         .live_moves(preview.is_some())
                         .automation_key(format!("track.{}", tracks[at].name))
@@ -528,6 +531,28 @@ fn a_live_move_keeps_the_source_press_while_its_clip_is_on_another_row() {
             .iter()
             .any(|(track, row)| *track == BASS && row.clip.iter().any(|step| matches!(step, EditEvent::Commit {id, ..} if *id == gesture)))
     );
+}
+
+/// A sideways drag that began on the clip's value line goes on too while the host previews the clip, and its line with
+/// it, on another row.
+#[trial]
+fn a_live_move_from_the_clips_line_goes_on_while_its_clip_is_on_another_row() {
+    let preview = Rc::new(Cell::new(BASS));
+    let mut rig = stack_rows(AltWheel::Zoom, "Bass", HEADER_LEAST, false, Some(preview.clone()));
+    rig.seen.borrow_mut().lined = true;
+    rig.fixture.settle();
+    let from = rig.fixture.by_label("Volume").expect("the clip's line").center();
+    rig.fixture.drag_hold_at(from, vec2(60.0, 3.0));
+    preview.set(DRUMS);
+    let to = Pos2::new(from.x + 60.0, rig.row(DRUMS).center().y);
+    for n in 0..20u8 {
+        rig.fixture.frame(vec![moved(to + vec2(f32::from(n % 3), 0.0))]);
+    }
+    rig.fixture.release_at(to);
+    let seen = rig.seen.borrow();
+    assert!(seen.events.iter().all(|(_, row)| row.line.is_none()), "the level stays");
+    let steps: Vec<_> = seen.events.iter().filter(|(track, _)| *track == BASS).flat_map(|(_, row)| row.clip.iter()).collect();
+    assert!(matches!(steps.first(), Some(EditEvent::Begin { .. })) && matches!(steps.last(), Some(EditEvent::Commit { .. })), "one move: {steps:?}");
 }
 
 /// The first diagonal motion and button-up can each be the only sample at a new time and track.
