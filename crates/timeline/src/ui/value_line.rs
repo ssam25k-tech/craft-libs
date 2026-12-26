@@ -411,6 +411,24 @@ fn tiny_volume_paths_keep_endpoints_and_turns() {
     assert_eq!(alternating, original);
 }
 
+/// The part a clip's line is pressed on under [`ValueTool::Edit`].
+pub(super) fn clip_line_part(clip: ClipId) -> PartRef {
+    LINE.at(owner_index(LineOwner::Clip(clip)))
+}
+
+/// How far sideways a drag has gone at its start to be the clip's. A press held still for `MAX_CLICK_TIME` starts its
+/// drag within slop, where a point of drift says nothing about its direction: that one stays the line's.
+const SIDEWAYS: f32 = 4.0;
+
+/// Whether the drag `press` starts on a clip's line is the clip's: it goes more sideways than up or down, where a level
+/// has nothing to follow. A drag with Shift stays the line's, as an app may move several levels with it.
+pub(super) fn starts_clip_drag(press: &PressState) -> bool {
+    matches!(press.phase, PressPhase::DragStart { start, pos, .. } if {
+        let by = (pos - start.origin).abs();
+        by.x > by.y && by.x >= SIDEWAYS && !press.mods.shift
+    })
+}
+
 /// One value line: what a press does depends on its [`ValueTool`].
 ///
 /// - Under `Edit`, a click with `adding`, or with just Cmd/Ctrl or Alt/Option on a clip's line, adds a frame-snapped
@@ -419,6 +437,8 @@ fn tiny_volume_paths_keep_endpoints_and_turns() {
 /// - Under `Draw` and `Line`, a drag off the keys and bends is a stroke and a click with no drag a one-point stroke;
 ///   under `Select`, a click off the keys clears the selection (not with Shift) and a drag sweeps a box. Their
 ///   surface takes the line's place: a clip's line spans its points' time, a track's or the strip's its whole band.
+/// - Under `Edit` with no `adding`, a drag of a clip's line that starts sideways is not the line's: the lane moves the
+///   clip, as if the drag began on the clip's body beside the line. With Shift held at its start it stays the line's.
 /// - In every tool a key drag moves the key in time and value, a bend drag moves its bend, a secondary click on a key
 ///   or a bend reports its menu, Delete removes the focused key and Escape cancels a drag. Every time the line
 ///   reports is frame-snapped; the host rounds to a grid of its own.
@@ -629,6 +649,11 @@ impl<'a> ValueLine<'a> {
 
     fn surface_part(&self) -> PartRef {
         SURFACE.at(owner_index(self.owner))
+    }
+
+    /// Whether the drag `press` starts on the line is not the line's: the lane moves the clip.
+    fn leaves_to_clip(&self, press: &PressState, adding: bool) -> bool {
+        !adding && matches!(self.owner, LineOwner::Clip(_)) && starts_clip_drag(press)
     }
 
     /// The band part a click adds a key in: a track's or the strip's line while keys are being added under `Edit`, as
@@ -873,11 +898,12 @@ impl<'a> ValueLine<'a> {
                     Some(EditEvent::set(Mixed::Same(ValueLineEdit::DeleteKey { at }), ValueLineEdit::AddKey { at, position }, label(), None));
             }
         }
-        if let Some(press) = cx.part_if_declared(self.line_part()).map(|result| result.press)
+        if let Some(press) = cx.part_if_declared(self.line_part()).map(|result| result.press).filter(|press| !self.leaves_to_clip(press, adding))
             && press.phase.start().is_some_and(|start| start.button == PointerButton::Primary)
         {
             note_opened(press, &mut events);
-            // A modified click on a clip uses the Pen's frame and interpolated level. A drag still moves the line.
+            // A modified click on a clip uses the Pen's frame and interpolated level. A drag up or down
+            // still moves the line.
             let add_key = adding || (matches!(self.owner, LineOwner::Clip(_)) && matches!(press.mods, Mods::CMD | Mods::ALT));
             match press.phase {
                 PressPhase::DragStart { start, .. } => {

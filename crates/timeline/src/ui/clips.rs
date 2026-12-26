@@ -30,7 +30,7 @@ use craft_ui::style::{ComponentStyle, DataColor, Stateful, States, StyleColor, S
 use egui::{Color32, CornerRadius, Pos2, Rect, Response, Vec2, pos2, vec2};
 
 use super::transition::{TransitionContent, TransitionInfo, TransitionSpanEvents, TransitionSpans};
-use super::value_line::{ValueLine, ValueLineEdit, ValueLineLook, ValueTool};
+use super::value_line::{ValueLine, ValueLineEdit, ValueLineLook, ValueTool, clip_line_part, starts_clip_drag};
 use super::view::{TimelineLook, TimelineWords, level_scale, time_axis, time_divisions};
 use super::{TimeAxis, label_palette};
 use crate::clips::{ClipEdge, ClipEdit, EdgeHit, EdgeZones, SnapTargets, TrimKind, edge_at, edge_zone, selection_trim, snap_floor, snap_time_except};
@@ -1798,6 +1798,25 @@ impl<'a> ClipLane<'a> {
             && result.press.phase.is_press()
         {
             pressing = Some((None, result.press));
+        }
+        // A press on a clip's line may turn out to drag the clip: the lane holds it as one on the body, and lets it go when
+        // the drag starts up or down, which moves the level.
+        if pressing.is_none() && !self.locked && self.line_tool == ValueTool::Edit {
+            let line = self.clips.iter().map(|clip| clip.id).chain(gone).find_map(|clip| {
+                let press = cx.part_if_declared(clip_line_part(clip)).map(|result| result.press).filter(|press| press.phase.is_press())?;
+                Some((Some(clip), press))
+            });
+            let holds = cx.press_slot::<Pressed>().is_some();
+            let latched = *cx.press_slot::<LatchedTool>();
+            pressing = line.filter(|(_, press)| {
+                let tool = latched.map_or_else(|| self.tool_for(press.mods), |latched| latched.0);
+                tool == TimelineTool::Selection
+                    && match press.phase {
+                        PressPhase::Down { .. } => true,
+                        PressPhase::DragStart { .. } => holds && starts_clip_drag(press),
+                        _ => holds,
+                    }
+            });
         }
         // A press takes the tool of the modifiers it went down with and keeps it to its end; with none, the tool follows
         // the held modifiers.
